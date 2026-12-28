@@ -337,6 +337,110 @@ describe('askQuestion budget', () => {
   });
 });
 
+describe('askQuestion citation following', () => {
+  type DoneEvent = Extract<QAEvent, { kind: 'done' }>;
+
+  /** Runs one ask and hands back both the done event and the prompt we sent. */
+  async function runAsk(
+    store: MemoryStore,
+    idx: SearchIndex,
+    maxSourceChars?: number,
+  ): Promise<{ done: DoneEvent; prompt: string }> {
+    const adapter = fakeAdapter([
+      [
+        { kind: 'delta', text: 'Answer [1].' },
+        { kind: 'done', usage: { input_tokens: 10, output_tokens: 5 } },
+      ],
+    ]);
+    const events: QAEvent[] = [];
+    for await (const e of askQuestion({
+      question: 'What is RAG?',
+      store,
+      index: idx,
+      adapter,
+      model: 'gpt-4o-mini',
+      maxSourceChars,
+    })) {
+      events.push(e);
+    }
+    const done = events.find((e): e is DoneEvent => e.kind === 'done');
+    if (!done) throw new Error('no done event');
+    return { done, prompt: String(adapter.calls[0]?.messages[0]?.content ?? '') };
+  }
+
+  let store: MemoryStore;
+  let idx: SearchIndex;
+
+  beforeEach(async () => {
+    store = new MemoryStore();
+    idx = await seedWiki(store);
+  });
+
+  it('follows a [@path] citation into the prompt and reports it as followed', async () => {
+    const cited = 'sources/contributors/u/2026-01-01.md';
+    await store.writeText('wiki/notes/rag.md', `# RAG\n\nRetrieval-augmented generation. [@${cited}]\n`);
+    await store.writeText(cited, '# U daily\n\nRAG failed on our corpus; we switched to a wiki.\n');
+
+    const { done, prompt } = await runAsk(store, idx, 50000);
+
+    expect(prompt).toContain(`--- [source] cited by rag: ${cited} ---`);
+    expect(prompt).toContain('we switched to a wiki');
+    expect(done.budget.followed).toEqual([cited]);
+  });
+
+  it('silently skips a citation whose file does not exist', async () => {
+    await store.writeText('wiki/notes/rag.md', '# RAG\n\nSee [@sources/contributors/u/missing.md]\n');
+
+    const { done, prompt } = await runAsk(store, idx, 50000);
+
+    expect(done.budget.followed).toEqual([]);
+    expect(done.budget.clipped).toEqual([]);
+    expect(prompt).not.toContain('[source] cited by');
+    // A missing file must not inflate the retrieval accounting either.
+    expect(done.budget.retrievedChars).toBe(done.budget.sentChars);
+  });
+
+  it('does not re-load a citation that is already a candidate', async () => {
+    const cited = 'sources/contributors/u/2026-01-01.md';
+    const citedBody = '# U daily\n\nfirst line summary.\n\nUNIQUE-MARKER body text.\n';
+    await store.writeText(cited, citedBody);
+    await store.writeText('wiki/notes/rag.md', `# RAG\n\nSynthesis. [@${cited}]\n`);
+    idx.add({ path: cited, title: 'U daily', body: 'retrieval generation RAG', type: 'source' });
+
+    const { done, prompt } = await runAsk(store, idx, 50000);
+
+    expect(done.sources.map((s) => s.path)).toContain(cited);
+    expect(prompt.split('UNIQUE-MARKER').length - 1).toBe(1);
+    expect(done.budget.followed).toEqual([]);
+  });
+
+  it('follows at most 3 cited files', async () => {
+    const paths = [1, 2, 3, 4].map((i) => `sources/contributors/u/2026-01-0${i}.md`);
+    for (const p of paths) await store.writeText(p, `# ${p}\n\nbody of ${p}\n`);
+    await store.writeText(
+      'wiki/notes/rag.md',
+      `# RAG\n\n${paths.map((p) => `claim [@${p}]`).join('\n\n')}\n`,
+    );
+
+    const { done } = await runAsk(store, idx, 50000);
+
+    expect(done.budget.followed).toEqual(paths.slice(0, 3));
+  });
+
+  it('follows nothing and marks the citation clipped when the budget is already spent', async () => {
+    const cited = 'sources/contributors/u/2026-01-01.md';
+    await store.writeText('wiki/notes/rag.md', `# RAG\n\n${'retrieval '.repeat(50)} [@${cited}]\n`);
+    await store.writeText(cited, '# U daily\n\nbody\n');
+
+    // The note alone eats the whole budget, so the citation can't fit.
+    const { done, prompt } = await runAsk(store, idx, 20);
+
+    expect(done.budget.followed).toEqual([]);
+    expect(done.budget.clipped).toEqual(['wiki/notes/rag.md', cited]);
+    expect(prompt).not.toContain('[source] cited by');
+  });
+});
+
 describe('preferSources', () => {
   const research: SearchResult = { path: 'sources/research/a.md', title: 'a', type: 'concept', score: 10 };
   const contributor: SearchResult = { path: 'sources/contributors/u/n.md', title: 'n', type: 'source', score: 9 };

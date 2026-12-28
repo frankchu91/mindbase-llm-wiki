@@ -569,6 +569,104 @@ describe('lint deterministic findings', () => {
   });
 });
 
+describe('lint near_duplicate: content tier', () => {
+  const noFindings = JSON.stringify({ findings: [] });
+  // Unit vectors in R³ so similarities are exact: A·B = 0.98 (duplicates),
+  // A·C = 0 and B·C ≈ 0.199 (both well under the 0.86 floor).
+  const A = [1, 0, 0];
+  const B = [0.98, Math.sqrt(1 - 0.98 ** 2), 0];
+  const C = [0, 1, 0];
+
+  const page = async (slug: string, body = 'body text'): Promise<void> => {
+    await writeFile(
+      join(root, 'sources', 'research', `${slug}.md`),
+      `# ${slug}\n\n${body}\n\n[@sources/contributors/u/src.md]\n`,
+      'utf-8',
+    );
+  };
+
+  const lintWith = async (embedPage: OpsCtx['embedPage']): Promise<StoredFinding[]> => {
+    const c = collect();
+    await runLint({ ...scriptedCtx([noFindings]), embedPage }, c.emit);
+    const ev = c.events.find((e) => e.kind === 'findings');
+    expect(c.events.some((e) => e.kind === 'error')).toBe(false);
+    return ev && ev.kind === 'findings' ? ev.findings : [];
+  };
+
+  /** Fake embedder: slug → scripted vector, unknown slugs get no vector. */
+  const scriptedEmbed = (map: Record<string, number[]>): OpsCtx['embedPage'] =>
+    async (slug) => map[slug] ?? null;
+
+  beforeEach(async () => {
+    await writeFile(join(root, 'sources', 'contributors', 'u', 'src.md'), 's', 'utf-8');
+  });
+
+  it('unrelated slugs with near-identical vectors → one content near_duplicate', async () => {
+    await page('attention-residue');
+    await page('why-multitasking-is-expensive');
+    const dups = (await lintWith(scriptedEmbed({
+      'attention-residue': A,
+      'why-multitasking-is-expensive': B,
+    }))).filter((f) => f.kind === 'near_duplicate');
+    expect(dups).toHaveLength(1);
+    expect([...dups[0]!.pages].sort()).toEqual([
+      'sources/research/attention-residue.md',
+      'sources/research/why-multitasking-is-expensive.md',
+    ]);
+    expect(dups[0]!.detail).toContain('similar by content');
+    expect(dups[0]!.detail).toBe(
+      '"attention-residue" and "why-multitasking-is-expensive" read as the same concept '
+      + '(0.98 similar by content). Extend one page instead of keeping both.',
+    );
+  });
+
+  it('orthogonal vectors → no near_duplicate', async () => {
+    await page('attention-residue');
+    await page('sourdough-starter');
+    const dups = (await lintWith(scriptedEmbed({
+      'attention-residue': A,
+      'sourdough-starter': C,
+    }))).filter((f) => f.kind === 'near_duplicate');
+    expect(dups).toEqual([]);
+  });
+
+  it('a page already paired by name is not paired again by content', async () => {
+    await page('alpha-beta');
+    await page('alpha-betas');
+    await page('gamma');
+    await page('delta');
+    // Every page embeds to the SAME vector — only the two the name tier did
+    // not claim may form a content pair.
+    const dups = (await lintWith(scriptedEmbed({
+      'alpha-beta': A, 'alpha-betas': A, gamma: A, delta: A,
+    }))).filter((f) => f.kind === 'near_duplicate');
+    expect(dups).toHaveLength(2);
+    expect([...dups[0]!.pages].sort()).toEqual(['sources/research/alpha-beta.md', 'sources/research/alpha-betas.md']);
+    expect(dups[0]!.detail).toContain('look like the same concept');
+    expect([...dups[1]!.pages].sort()).toEqual(['sources/research/delta.md', 'sources/research/gamma.md']);
+    expect(dups[1]!.detail).toContain('similar by content');
+  });
+
+  it('an embedPage that throws leaves the name tier intact and the op successful', async () => {
+    await page('alpha-beta');
+    await page('alpha-betas');
+    await page('unrelated-one');
+    await page('unrelated-two');
+    const dups = (await lintWith(async () => {
+      throw new Error('model unreachable');
+    })).filter((f) => f.kind === 'near_duplicate');
+    expect(dups).toHaveLength(1);
+    expect([...dups[0]!.pages].sort()).toEqual(['sources/research/alpha-beta.md', 'sources/research/alpha-betas.md']);
+  });
+
+  it('no embedPage at all → name tier only (unchanged behaviour)', async () => {
+    await page('attention-residue');
+    await page('why-multitasking-is-expensive');
+    const dups = (await lintWith(undefined)).filter((f) => f.kind === 'near_duplicate');
+    expect(dups).toEqual([]);
+  });
+});
+
 describe('contribute: fail-open when the plan fails after the entry was saved', () => {
   const throwingCtx = (): OpsCtx => ({
     ...scriptedCtx(['{}']),

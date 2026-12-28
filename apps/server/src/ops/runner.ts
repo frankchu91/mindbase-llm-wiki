@@ -58,6 +58,8 @@ export interface OpsCtx extends LlmCtx {
   findRelated?: (text: string, k: number) => Promise<RelatedPage[]>;
   /** Optional Brave Search key — enables web mode for the research op. */
   braveApiKey?: string;
+  /** Vector for a research page, cached by content hash; null when embeddings are unavailable. */
+  embedPage?: (slug: string, content: string) => Promise<number[] | null>;
 }
 
 // --- pending contribute plans (checkpoint state) ---
@@ -447,6 +449,81 @@ export function nearDuplicatePairs(pages: ResearchPage[]): Array<{ a: ResearchPa
   return pairs;
 }
 
+/**
+ * Cosine floor for calling two pages the same concept by content. Tuned high:
+ * BGE-M3 puts merely related wiki pages around 0.7-0.8, so 0.86 is "these two
+ * pages say the same thing in different words".
+ */
+export const NEAR_DUPLICATE_MIN_COSINE = 0.86;
+const CONTENT_EMBED_CHARS = 2_000;
+
+export interface ContentDuplicatePair { a: ResearchPage; b: ResearchPage; similarity: number }
+
+/**
+ * Cosine of two normalized vectors (= dot product). Local copy rather than a
+ * `@mindbase/core` import — same six lines already live in `query-expand.ts`
+ * and `semantic-search.ts`, and `cosineSimilarity` is not on core's barrel.
+ */
+function cosine(a: number[], b: number[]): number {
+  let dot = 0;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) dot += a[i]! * b[i]!;
+  return dot;
+}
+
+/**
+ * Content tier of the near-duplicate check: pages whose bodies embed to
+ * nearly the same vector, even when their slugs share no words (the name tier
+ * can only catch `deep-work` ≈ `deep-work-habits`). Pages already paired by
+ * name are skipped, pairing is greedy highest-similarity-first so each page
+ * lands in at most one pair, and embeddings are strictly best-effort — a
+ * missing hook, a null vector or a throw all degrade to no content pairs.
+ */
+export async function contentDuplicatePairs(
+  ctx: OpsCtx,
+  pages: ResearchPage[],
+  excludePaths: ReadonlySet<string>,
+): Promise<ContentDuplicatePair[]> {
+  const embedPage = ctx.embedPage;
+  if (!embedPage) return [];
+  try {
+    const candidates = pages.filter((p) => !excludePaths.has(p.path));
+    if (candidates.length < 2) return [];
+    const vectors = await Promise.all(
+      candidates.map(async (p) => {
+        const body = await readFile(join(ctx.projectRoot, p.path), 'utf-8').catch(() => p.excerpt);
+        const text = body.slice(0, CONTENT_EMBED_CHARS).trim();
+        if (!text) return null;
+        return embedPage(p.slug, text);
+      }),
+    );
+    const scored: Array<{ i: number; j: number; similarity: number }> = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const vi = vectors[i];
+      if (!vi || vi.length === 0) continue;
+      for (let j = i + 1; j < candidates.length; j++) {
+        const vj = vectors[j];
+        if (!vj || vj.length === 0) continue;
+        const similarity = cosine(vi, vj);
+        if (similarity >= NEAR_DUPLICATE_MIN_COSINE) scored.push({ i, j, similarity });
+      }
+    }
+    scored.sort((x, y) => y.similarity - x.similarity || x.i - y.i || x.j - y.j);
+    const used = new Set<number>();
+    const pairs: ContentDuplicatePair[] = [];
+    for (const s of scored) {
+      if (pairs.length >= MAX_NEAR_DUPLICATE_PAIRS) break;
+      if (used.has(s.i) || used.has(s.j)) continue;
+      used.add(s.i);
+      used.add(s.j);
+      pairs.push({ a: candidates[s.i]!, b: candidates[s.j]!, similarity: s.similarity });
+    }
+    return pairs;
+  } catch {
+    return [];
+  }
+}
+
 export interface DeterministicInput {
   pages: ResearchPage[];
   sources: SourceStat[];
@@ -458,6 +535,12 @@ export interface DeterministicInput {
   missingPaths: ReadonlySet<string>;
   /** Normalized slugs of every research page and contributor note — valid `[[wikilink]]` targets. */
   linkTargets: ReadonlySet<string>;
+  /**
+   * Pages that read as the same concept by embedding similarity, from
+   * `contentDuplicatePairs` (async, so computed by the caller). Absent when
+   * embeddings are unavailable — the name tier then stands alone.
+   */
+  contentDuplicates?: ContentDuplicatePair[];
 }
 
 const finding = (kind: Finding['kind'], pages: string[], detail: string): StoredFinding => ({
@@ -470,7 +553,9 @@ const finding = (kind: Finding['kind'], pages: string[], detail: string): Stored
  * (older than context.md) yet never cited anywhere (skipped entirely when
  * there is no context.md); citations whose file is gone; wikilinks whose
  * target page/note does not exist; pairs of pages whose slugs name the same
- * concept. Pure and synchronous — all fs facts arrive precomputed.
+ * concept, followed by pairs whose *content* does (precomputed, since
+ * embedding is async). Pure and synchronous — all fs facts arrive
+ * precomputed.
  */
 export function deterministicFindings(input: DeterministicInput): StoredFinding[] {
   const { pages, sources, contextMtimeMs, contextCites, missingPaths, linkTargets } = input;
@@ -520,11 +605,19 @@ export function deterministicFindings(input: DeterministicInput): StoredFinding[
     }
   }
 
-  const nearDuplicates = nearDuplicatePairs(pages).map(({ a, b }) => finding(
+  const namePairs = nearDuplicatePairs(pages).map(({ a, b }) => finding(
     'near_duplicate',
     [a.path, b.path],
     `"${a.slug}" and "${b.slug}" look like the same concept. Extend one page instead of keeping both.`,
   ));
+  const contentPairs = (input.contentDuplicates ?? []).map(({ a, b, similarity }) => finding(
+    'near_duplicate',
+    [a.path, b.path],
+    `"${a.slug}" and "${b.slug}" read as the same concept (${similarity.toFixed(2)} similar by content). `
+    + 'Extend one page instead of keeping both.',
+  ));
+  // Name tier first; the two tiers share one cap so lint never floods.
+  const nearDuplicates = [...namePairs, ...contentPairs].slice(0, MAX_NEAR_DUPLICATE_PAIRS);
 
   return [...unsourced, ...uncited, ...brokenCitations, ...brokenLinks, ...nearDuplicates];
 }
@@ -594,9 +687,15 @@ export async function runLint(ctx: OpsCtx, emit: (e: OpEvent) => void): Promise<
       }));
     emit({ kind: 'phase', phase: 'verifying evidence' });
     const { kept, dropped } = await verifyEvidence(ctx.projectRoot, modelFindings);
+    // Content tier of near_duplicate: embed the pages the name tier did not
+    // already pair. Best-effort — `contentDuplicatePairs` swallows failures.
+    const namePaired = new Set(nearDuplicatePairs(pages).flatMap(({ a, b }) => [a.path, b.path]));
+    const contentDuplicates = await contentDuplicatePairs(ctx, pages, namePaired);
     const findings: StoredFinding[] = [
       ...kept,
-      ...deterministicFindings({ pages, sources, contextMtimeMs, contextCites, missingPaths, linkTargets }),
+      ...deterministicFindings({
+        pages, sources, contextMtimeMs, contextCites, missingPaths, linkTargets, contentDuplicates,
+      }),
     ];
     const artifact: LintArtifact = { date, findings, dropped };
     await mkdir(lintDir(ctx.projectRoot), { recursive: true });

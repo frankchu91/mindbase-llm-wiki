@@ -216,6 +216,7 @@ export function ChatMessage({
         {msg.budget && msg.budget.retrievedChars > 0 && (
           <div className="mt-2 text-[10.5px]" style={{ color: 'var(--text-faint)' }} data-testid="answer-budget">
             read {msg.sources?.length ?? 0} pages · {fmtChars(msg.budget.sentChars)} of {fmtChars(msg.budget.retrievedChars)} chars fit
+            {(msg.budget.followed?.length ?? 0) > 0 && ` · +${msg.budget.followed.length} cited sources`}
             {msg.budget.clipped.length > 0 && ` · clipped: ${msg.budget.clipped.map(basename).join(', ')}`}
           </div>
         )}

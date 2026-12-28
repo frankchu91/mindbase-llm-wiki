@@ -63,6 +63,12 @@ export interface RetrievalBudget {
    * De-duplicated, in encounter order.
    */
   clipped: string[];
+  /**
+   * Project-relative paths of cited source files (`[@path]` in a wiki page)
+   * that were followed and placed in the prompt. De-duplicated, in encounter
+   * order. Empty when nothing was followed.
+   */
+  followed: string[];
 }
 
 const READ_FILE_TOOL = {
@@ -104,6 +110,12 @@ interface CandidateSummary {
 }
 
 const SOURCE_BOOST = 1.2;
+
+/** Deterministic citation marker written by every AI page: `[@sources/...md]`. */
+const CITATION_RE = /\[@([^\]\s]+)\]/g;
+
+/** How many cited source files a single answer may pull in behind the wiki pages. */
+const MAX_FOLLOWED = 3;
 
 /**
  * Re-rank BM25 hits so the user's own material (type 'source') edges out
@@ -251,12 +263,28 @@ export async function* askQuestion(opts: AskOptions): AsyncIterable<QAEvent> {
     }
   }
 
+  // Citations (`[@path]`) harvested from the TIER 2 bodies, in encounter
+  // order, with the page that cited each one first. Followed after the loop so
+  // the wiki pages themselves keep budget priority.
+  const citedPaths: string[] = [];
+  const citedBy = new Map<string, string>();
+
   // TIER 2: Load wiki notes + their raw sources. Bodies are read even once
   // the budget is exhausted so retrievedChars/clipped reflect what was dropped.
   for (const cand of numberedSources.slice(0, 3)) {
     try {
       const noteBody = await store.readText(cand.path);
       retrievedChars += noteBody.length;
+
+      // Parse citations from the FULL body — a citation in a clipped tail
+      // still names a real source file worth reading.
+      for (const m of noteBody.matchAll(CITATION_RE)) {
+        const cited = m[1];
+        if (!cited || citedBy.has(cited)) continue;
+        citedPaths.push(cited);
+        citedBy.set(cited, cand.title);
+      }
+
       const remaining = MAX_SOURCE_CHARS - usedChars;
       if (remaining <= 0) {
         markClipped(cand.path);
@@ -291,7 +319,36 @@ export async function* askQuestion(opts: AskOptions): AsyncIterable<QAEvent> {
     } catch { /* skip */ }
   }
 
-  const budget: RetrievalBudget = { retrievedChars, sentChars: usedChars, clipped };
+  // TIER 2b: follow the `[@path]` citations. The compiled wiki works better as
+  // a map than as the answer, so once the wiki pages are in we read the source
+  // files they point at.
+  const followed: string[] = [];
+  const candidatePaths = new Set(numberedSources.map((s) => s.path));
+  let loadedFollows = 0;
+  for (const path of citedPaths) {
+    if (loadedFollows >= MAX_FOLLOWED) break;
+    if (candidatePaths.has(path)) continue; // already loaded as a candidate
+    let body: string;
+    try {
+      body = await store.readText(path);
+    } catch {
+      continue; // broken citation — lint reports those, retrieval stays quiet
+    }
+    loadedFollows += 1;
+    retrievedChars += body.length;
+    const remaining = MAX_SOURCE_CHARS - usedChars;
+    if (remaining <= 0) {
+      markClipped(path);
+      continue;
+    }
+    const truncated = body.slice(0, Math.min(3000, remaining));
+    sourceBlocks.push(`--- [source] cited by ${citedBy.get(path) ?? path}: ${path} ---\n${truncated}`);
+    usedChars += truncated.length;
+    if (truncated.length < body.length) markClipped(path);
+    followed.push(path);
+  }
+
+  const budget: RetrievalBudget = { retrievedChars, sentChars: usedChars, clipped, followed };
 
   const fullContentStr = sourceBlocks.length > 0
     ? '\n\n' + sourceBlocks.join('\n\n')

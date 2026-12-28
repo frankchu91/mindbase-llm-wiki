@@ -19,13 +19,13 @@ async function logQuery(root: string, question: string, done: DoneEvent): Promis
     const date = now.toISOString().slice(0, 10);
     const time = now.toISOString().slice(11, 16);
     const q = question.replace(/\s+/g, ' ').trim().slice(0, 80).replace(/"/g, "'");
-    const { sentChars, retrievedChars } = done.budget;
+    const { sentChars, retrievedChars, followed } = done.budget;
     // `sources` = pages placed in the prompt; `citations` = the subset the
     // answer actually pointed at. Both matter: read-but-uncited is the
     // signal that retrieval found it and the model ignored it.
     const read = done.sources.slice(0, 6).map((c) => c.path).join(', ');
     const tail = read ? ` read: ${read}` : '';
-    const line = `## [${date} ${time}] query | "${q}" read=${done.sources.length} cited=${done.citations.length} sent=${sentChars}/${retrievedChars} chars${tail}\n`;
+    const line = `## [${date} ${time}] query | "${q}" read=${done.sources.length} cited=${done.citations.length} sent=${sentChars}/${retrievedChars} chars followed=${followed.length}${tail}\n`;
     const logFile = join(root, 'logs', `${date}.md`);
     await mkdir(dirname(logFile), { recursive: true });
     await appendFile(logFile, line, 'utf-8');

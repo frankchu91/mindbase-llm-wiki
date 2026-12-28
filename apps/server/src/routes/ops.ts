@@ -3,6 +3,7 @@
 // SSE endpoints for server-side operations (UI parity with the plugin).
 import { Router } from 'express';
 import type { Request, Response } from 'express';
+import { join } from 'node:path';
 import type { ServerContext } from '../context';
 import { projectRoot as makeProjectRoot, detectLayoutVersion } from '../context';
 import {
@@ -12,6 +13,8 @@ import {
 } from '../ops/runner';
 import { makeHybridSearchClosure } from '../lib/compile-deps';
 import { resolveUser } from '../lib/user-attribution';
+import { embed } from '../lib/embedder';
+import { EmbeddingStore } from '@mindbase/core';
 
 function sse(ctx: ServerContext, res: Response): (e: OpEvent) => void {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -51,7 +54,48 @@ async function opsCtx(ctx: ServerContext, req: Request): Promise<OpsCtx | { erro
       const hits = await hybrid(text.slice(0, 300), k);
       return hits.map((h) => ({ path: h.path, excerpt: `${h.title}: ${h.one_liner || ''}`.slice(0, 200) }));
     },
+    embedPage: (slug, content) => embedResearchPage(ctx, projectId, slug, content),
   };
+}
+
+/**
+ * Ops vectors live in their own store, NOT `ctx.embeddingStore`. That store is
+ * the retrieval index: `hybridSearch` and `didYouMean` score every entry it
+ * lists and resolve each hit by slug, so a lint vector in there would surface
+ * as a search result with no page behind it. Keyed by `<projectId>:<slug>`
+ * because the directory is shared across projects.
+ */
+const opsEmbeddings = new Map<string, EmbeddingStore>();
+function opsEmbeddingStore(dataDir: string): EmbeddingStore {
+  let store = opsEmbeddings.get(dataDir);
+  if (!store) {
+    store = new EmbeddingStore(join(dataDir, '.ops'));
+    opsEmbeddings.set(dataDir, store);
+  }
+  return store;
+}
+
+/**
+ * Vector for a research page, cached by content hash. Returns null on any
+ * failure: embeddings must never break an op.
+ */
+async function embedResearchPage(
+  ctx: ServerContext,
+  projectId: string,
+  slug: string,
+  content: string,
+): Promise<number[] | null> {
+  const store = opsEmbeddingStore(ctx.dataDir);
+  const key = `${projectId}:${slug}`;
+  try {
+    const cached = await store.get(key);
+    if (cached && cached.content_hash === EmbeddingStore.contentHash(content)) return cached.vector;
+    const vector = await embed(content);
+    await store.set(key, content, vector);
+    return vector;
+  } catch {
+    return null;
+  }
 }
 
 export function opsRoutes(ctx: ServerContext): Router {

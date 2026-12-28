@@ -20,6 +20,8 @@ export interface RetrievalBudget {
   retrievedChars: number;
   sentChars: number;
   clipped: string[];
+  /** Cited source files followed from the wiki pages and placed in the prompt. */
+  followed: string[];
 }
 
 export interface ChatMessage {
