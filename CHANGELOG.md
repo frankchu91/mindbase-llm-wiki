@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.7 (2026-12-27)
+
+### Added — the wiki as a map, not the whole answer
+
+- **Answers follow their sources.** A retrieved page's `[@path]`
+  citations are now read back at query time: up to three cited source
+  files are pulled into the prompt after the pages themselves. The
+  compiled page tells the model *where* the fact lives; the source
+  supplies the fact. Benchmarks posted under Karpathy's gist put this
+  gap at ~15 points on precise questions, and until now MindBase wrote
+  citations without ever reading them back.
+- The answer's budget line reports it: `read 3 pages · 9.1k of 14.2k
+  chars fit · +2 cited sources`, and the query log line gains
+  `followed=N`.
+- **`near duplicate` also compares content, not just page names.** Two
+  pages on the same concept with unrelated titles are now paired by
+  embedding similarity, labelled `(0.91 similar by content)` so you can
+  tell which tier fired. Name-based pairs still come first; with no
+  embeddings available, lint behaves exactly as before.
+
 ## 0.4.6 (2026-10-09)
 
 ### Added — second round from the Karpathy thread
